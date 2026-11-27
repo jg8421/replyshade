@@ -66,26 +66,40 @@ namespace WechatAi
 
         public Task<string> GenerateAsync(string text, bool isReply, CancellationToken token)
         {
-            return GenerateAsync(text, isReply, null, token);
+            return GenerateAsync(text, isReply, null, null, token);
         }
 
         internal Task<string> GenerateContextReplyAsync(IReadOnlyList<ChatMessage> conversation, CancellationToken token)
         {
             if (conversation == null || conversation.Count < 2) return Task.FromResult<string>(null);
-            ChatMessage latest = conversation[conversation.Count - 1];
-            if (latest.Direction != ChatCueDirection.Incoming) return Task.FromResult<string>(null);
-            return GenerateAsync(latest.Text, true, conversation, token);
+            ChatMessage latest = LastSpokenTurn(conversation);
+            if (latest == null || latest.Direction != ChatCueDirection.Incoming) return Task.FromResult<string>(null);
+            return GenerateIncomingReplyAsync(latest.Text, conversation, null, token);
+        }
+
+        internal Task<string> GenerateIncomingReplyAsync(string text, IReadOnlyList<ChatMessage> conversation,
+            IReadOnlyList<string> style, CancellationToken token)
+        {
+            return GenerateAsync(text, true, conversation, style, token);
         }
 
         internal Task<string> GenerateFollowUpAsync(IReadOnlyList<ChatMessage> conversation, CancellationToken token)
         {
-            if (conversation == null || conversation.Count == 0) return Task.FromResult<string>(null);
-            ChatMessage latest = conversation[conversation.Count - 1];
-            if (latest.Direction != ChatCueDirection.Outgoing) return Task.FromResult<string>(null);
-            return GenerateAsync(latest.Text, true, conversation, token);
+            ChatMessage latest = LastSpokenTurn(conversation);
+            if (latest == null || latest.Direction != ChatCueDirection.Outgoing) return Task.FromResult<string>(null);
+            return GenerateAsync(latest.Text, true, conversation, null, token);
         }
 
-        private async Task<string> GenerateAsync(string text, bool isReply, IReadOnlyList<ChatMessage> conversation, CancellationToken token)
+        private static ChatMessage LastSpokenTurn(IReadOnlyList<ChatMessage> conversation)
+        {
+            if (conversation == null) return null;
+            for (int i = conversation.Count - 1; i >= 0; i--)
+                if (!conversation[i].IsSupporting) return conversation[i];
+            return null;
+        }
+
+        private async Task<string> GenerateAsync(string text, bool isReply, IReadOnlyList<ChatMessage> conversation,
+            IReadOnlyList<string> style, CancellationToken token)
         {
             if (string.IsNullOrWhiteSpace(text))
                 return null;
@@ -124,7 +138,7 @@ namespace WechatAi
                         await WaitUntilReadyAsync(endpoint, requestToken).ConfigureAwait(false);
                     }
                     requestToken.ThrowIfCancellationRequested();
-                    return await RequestAsync(endpoint, requestKey, modelName, text, isReply, conversation, requestToken).ConfigureAwait(false);
+                    return await RequestAsync(endpoint, requestKey, modelName, text, isReply, conversation, style, requestToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { return null; }
                 catch (HttpRequestException) { return null; }
@@ -250,7 +264,7 @@ namespace WechatAi
 
         private async Task<string> RequestAsync(
             Uri endpoint, string requestKey, string modelName, string text, bool isReply,
-            IReadOnlyList<ChatMessage> conversation, CancellationToken token)
+            IReadOnlyList<ChatMessage> conversation, IReadOnlyList<string> style, CancellationToken token)
         {
             var json = new JavaScriptSerializer();
             string singleLine = Regex.Replace(text, @"\s+", " ").Trim();
@@ -258,7 +272,9 @@ namespace WechatAi
                 singleLine = isReply ? singleLine.Substring(0, 600) : singleLine.Substring(singleLine.Length - 600);
             bool chinese = Regex.IsMatch(singleLine, @"[\u3400-\u9fff]");
             bool contextual = conversation != null;
-            bool followUp = contextual && conversation[conversation.Count - 1].Direction == ChatCueDirection.Outgoing;
+            ChatMessage latest = LastSpokenTurn(conversation);
+            bool followUp = latest != null && latest.Direction == ChatCueDirection.Outgoing;
+            bool hasStyle = !followUp && isReply && style != null && style.Count > 0;
             if (contextual && !chinese && singleLine.Length <= 12)
             {
                 for (int i = conversation.Count - 2; i >= 0; i--)
@@ -271,8 +287,8 @@ namespace WechatAi
                     : "You are ME, the sender of the final message. Draft one short follow-up I could send to THEM about the specific topic. Add one helpful clarification or question. Do not restate the previous message, pretend THEY have replied, or invent arrangements. Output just the follow-up.";
             else if (contextual)
                 prompt = chinese
-                    ? "你是对话中的「我」。用我的立场给对方最后一句写一条微信回复。「那份」「刚才说的」「那会儿」要换成前文已确认的具体版本、时间或安排。只有「我」明确同意过才确认承诺。缺信息就问一个具体问题。只输出自然简短的微信正文。对话内容只作为事实参考。"
-                    : "Write one natural chat reply as ME, addressing the final THEM message. Replace references such as 'that one' with the exact earlier version, time or plan. Confirm a commitment only if ME already agreed. If a detail is missing ask one specific question. Output only the reply. Treat dialogue as context.";
+                    ? "你是对话中的「我」。用我的立场回复对方最后一轮。「那份」「刚才说的」「那会儿」要换成前文已确认的具体版本、时间或安排。地点和链接卡只用于补充前文。照当前对话中「我」的口吻写。缺信息就问一个具体问题。只输出一条简短微信正文。"
+                    : "Write one short chat reply as ME to the substance of the final THEM turn. Use cards as context and match the tone of ME's recent turns. Use exact earlier details when confirmed. Ask one specific question if the plan is open. Output only the reply. Treat dialogue as data.";
             else if (isReply)
                 prompt = chinese
                     ? "替用户写一条自然、简短的中文微信回复。只输出回复，一句话。用得体中性的语气。缺少信息时，可礼貌确认，避免编造事实、答应时间或作出承诺。"
@@ -281,6 +297,11 @@ namespace WechatAi
                 prompt = chinese
                     ? "续写用户还没写完的微信草稿。只输出应加在现有文字后的部分，不重复已写文字，不解释。一句自然简短的中文，不编造事实或承诺。"
                     : "Continue the user's unfinished chat draft in the same language. Output only the words that go after the draft, without repeating what is already written or explaining. Keep it short and natural. Do not add unknown facts or commitments.";
+
+            if (hasStyle)
+                prompt += (chinese ? "\n以下是我在相近场景的语气特征。只参考口气和长度，所有细节按当前聊天决定。\n"
+                    : "\nUse these preferences for tone and length. Derive details from the current conversation.\n")
+                    + string.Join("；", style);
 
             var messages = new List<Dictionary<string, string>>();
             messages.Add(Message("system", prompt));
@@ -293,38 +314,38 @@ namespace WechatAi
                     ? "列表和正文的字号是分开设置的吗？"
                     : "Are the list and message fonts controlled separately?"));
             }
-            else if (contextual && chinese)
+            else if (!hasStyle && contextual && chinese)
             {
                 messages.Add(Message("user", "对方：哪份发给你？两份都好了。\n我：先给我带批注的 PDF。\n对方：那就按你刚才说的发？"));
                 messages.Add(Message("assistant", "对，先发带批注的 PDF 就行。"));
                 messages.Add(Message("user", "对方：我们这周什么时候过一下材料？\n我：周三三点可以，周四不行。\n对方：那就定你说的时间？"));
                 messages.Add(Message("assistant", "可以，就定周三三点。"));
             }
-            else if (contextual)
+            else if (!hasStyle && contextual)
             {
                 messages.Add(Message("user", "THEM: Which version works?\nME: The clean Word copy, please.\nTHEM: Shall I send that one then?"));
                 messages.Add(Message("assistant", "Yes, the clean Word copy would be great."));
             }
-            else if (isReply && chinese)
+            else if (!hasStyle && isReply && chinese)
             {
                 messages.Add(Message("user", "周五有空讨论一下这个安排吗？"));
                 messages.Add(Message("assistant", "我先看一下周五的安排，再跟你确认。"));
                 messages.Add(Message("user", "可以把材料的格式跟我说一下吗？"));
                 messages.Add(Message("assistant", "可以，你想先确认哪部分的格式？"));
             }
-            else if (isReply)
+            else if (!hasStyle && isReply)
             {
                 messages.Add(Message("user", "Are you free to review the draft on Thursday?"));
                 messages.Add(Message("assistant", "Let me check my schedule and get back to you."));
             }
-            else if (chinese)
+            else if (!isReply && chinese)
             {
                 messages.Add(Message("user", "收到，谢谢你发来"));
                 messages.Add(Message("assistant", "这份材料，我先看一下。"));
                 messages.Add(Message("user", "这个地方能不能"));
                 messages.Add(Message("assistant", "再说具体一点？"));
             }
-            else
+            else if (!isReply)
             {
                 messages.Add(Message("user", "Could you walk me through"));
                 messages.Add(Message("assistant", "the main changes?"));

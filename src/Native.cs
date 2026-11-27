@@ -224,7 +224,8 @@ namespace WechatAi
         private readonly ManualResetEventSlim ready = new ManualResetEventSlim();
         private Control pump;
         private IntPtr keyboardHook, mouseHook;
-        private bool acceptedKey, shortcutDown;
+        private bool acceptedKey;
+        private int shortcutDown;
         private int version;
         internal int Version { get { return Volatile.Read(ref version); } }
         internal bool Available { get { return Volatile.Read(ref keyboardHook) != IntPtr.Zero && Volatile.Read(ref mouseHook) != IntPtr.Zero; } }
@@ -286,13 +287,13 @@ namespace WechatAi
             Volatile.Write(ref keyboardHook, IntPtr.Zero);
             Volatile.Write(ref mouseHook, IntPtr.Zero);
             acceptedKey = false;
-            shortcutDown = false;
+            shortcutDown = 0;
         }
 
         private IntPtr Keyboard(int code, IntPtr message, IntPtr data)
         {
             IntPtr selected = target();
-            if (code < 0 || (selected == IntPtr.Zero && !acceptedKey && !shortcutDown))
+            if (code < 0 || (selected == IntPtr.Zero && !acceptedKey && shortcutDown == 0))
                 return Native.CallNextHookEx(keyboardHook, code, message, data);
             var key = (Native.KeyEvent)Marshal.PtrToStructure(data, typeof(Native.KeyEvent));
             bool released = (key.Flags & 0x80) != 0;
@@ -306,10 +307,10 @@ namespace WechatAi
                 }
                 return new IntPtr(1);
             }
-            bool shortcut = key.Key == 'J';
-            if (shortcut && released && shortcutDown)
+            bool shortcut = key.Key == 'J' || key.Key == 'L';
+            if (released && key.Key == shortcutDown)
             {
-                shortcutDown = false;
+                shortcutDown = 0;
                 return new IntPtr(1);
             }
             IntPtr foreground = Native.GetForegroundWindow();
@@ -330,14 +331,14 @@ namespace WechatAi
                     key.Key >= 0xA0 && key.Key <= 0xA5)
                     return Native.CallNextHookEx(keyboardHook, code, message, data);
                 Interlocked.Increment(ref version);
-                if (!command || !shortcutDown)
+                if (!command || key.Key != shortcutDown)
                 {
                     int value = key.Key;
                     dispatch(delegate { onKey(value, command, control, alt); });
                 }
                 if (command)
                 {
-                    shortcutDown = true;
+                    shortcutDown = key.Key;
                     return new IntPtr(1);
                 }
             }

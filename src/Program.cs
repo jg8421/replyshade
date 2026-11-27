@@ -1,5 +1,7 @@
 using System;
 using System.Drawing;
+using System.IO;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -45,6 +47,7 @@ namespace WechatAi
         private readonly ToolStripMenuItem pause;
         private readonly InputWatch input;
         private readonly LocalModel model;
+        private readonly ReplyHistory history;
         private readonly Func<IntPtr, bool> matchesWindow;
         private Offer offer;
         private CancellationTokenSource generation;
@@ -57,14 +60,17 @@ namespace WechatAi
         private int retries, lastViewport;
         private bool paused, warmRequested;
 
-        internal Assistant(Func<IntPtr, bool> matchesWindow = null, bool useModel = true)
+        internal Assistant(Func<IntPtr, bool> matchesWindow = null, bool useModel = true, ReplyHistory history = null)
         {
             this.matchesWindow = matchesWindow ?? Native.WeChat;
+            this.history = history ?? new ReplyHistory();
             model = useModel ? new LocalModel() : null;
             var uiHandle = ui.Handle;
             pause = new ToolStripMenuItem("暂停", null, delegate { SetPaused(!paused); });
             var menu = new ContextMenuStrip();
             menu.Items.Add(pause);
+            menu.Items.Add("导入回复语气样例…", null, delegate { ImportStyle(); });
+            menu.Items.Add("清除本机语气样例…", null, delegate { ClearStyle(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, delegate { ExitThread(); });
             tray = new NotifyIcon { Icon = SystemIcons.Information, Text = "微信 AI 悬浮回复", ContextMenuStrip = menu, Visible = true };
@@ -175,6 +181,11 @@ namespace WechatAi
             nextProbe = DateTime.UtcNow.AddMilliseconds(850);
             if (command)
             {
+                if (key == 'L')
+                {
+                    LearnVisible(window);
+                    return;
+                }
                 try
                 {
                     string message = Clipboard.ContainsText() ? Clipboard.GetText() : null;
@@ -194,6 +205,77 @@ namespace WechatAi
             {
                 Schedule(Trigger.ContinueDraft, 330);
             }
+        }
+
+        private void ImportStyle()
+        {
+            using (var choice = new OpenFileDialog
+            {
+                Title = "选择本机 UTF-8 回复样例",
+                Filter = "聊天回复对 (*.tsv)|*.tsv|所有文件 (*.*)|*.*",
+                CheckFileExists = true
+            })
+            {
+                if (choice.ShowDialog() == DialogResult.OK)
+                    UpdateStyle(delegate { return history.ImportTsv(choice.FileName); });
+            }
+        }
+
+        private void ClearStyle()
+        {
+            if (MessageBox.Show("移除当前 Windows 用户已保存的回复语气样例？", "微信 AI 悬浮回复",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            try
+            {
+                history.Clear();
+                StyleNotice("已清除本机语气样例。");
+            }
+            catch (IOException) { StyleNotice("无法清除语气样例。"); }
+            catch (UnauthorizedAccessException) { StyleNotice("无法清除语气样例。"); }
+        }
+
+        private async void LearnVisible(IntPtr window)
+        {
+            var bounds = Native.Bounds(window);
+            var editor = ComposerLayout.Find(window);
+            int version = input.Version;
+            if (editor.IsEmpty) { StyleNotice("请在电脑版微信打开有往来消息的聊天。"); return; }
+            var source = new CancellationTokenSource();
+            generation = source;
+            try
+            {
+                ChatCue cue = await ChatContext.ReadAsync(window, editor, source.Token);
+                if (source.IsCancellationRequested || !StillCurrent(window, IntPtr.Zero, bounds, version, true)) return;
+                if (!cue.HasView) { StyleNotice("当前可见对话读取失败。"); return; }
+                UpdateStyle(delegate { return history.LearnVisible(cue); });
+            }
+            catch (OperationCanceledException) { }
+            catch (System.Runtime.InteropServices.ExternalException) { StyleNotice("当前可见对话读取失败。"); }
+            finally
+            {
+                if (generation == source) generation = null;
+                source.Dispose();
+            }
+            if (StillCurrent(window, IntPtr.Zero, bounds, version, true)) Schedule(Trigger.OpenChat, 85);
+        }
+
+        private void UpdateStyle(Func<int> add)
+        {
+            try
+            {
+                int count = add();
+                StyleNotice(count > 0 ? "本机新增 " + count + " 条语气样例。" : "没有新增可用的语气样例。");
+            }
+            catch (InvalidDataException) { StyleNotice("请检查样例格式或本机语气库。"); }
+            catch (IOException) { StyleNotice("无法读取或保存语气样例。"); }
+            catch (UnauthorizedAccessException) { StyleNotice("无法访问语气样例文件。"); }
+            catch (CryptographicException) { StyleNotice("无法打开本机已加密的语气库。"); }
+            catch (ArgumentException) { StyleNotice("样例文件格式有误。"); }
+        }
+
+        private void StyleNotice(string text)
+        {
+            tray.ShowBalloonTip(2500, "微信 AI 悬浮回复", text, ToolTipIcon.Info);
         }
 
         private static bool IsDraftKey(int key)
@@ -284,6 +366,7 @@ namespace WechatAi
                 }
 
                 string suggestion;
+                string sourceAnchor = null;
                 int messageSignature = 0;
                 ChatCueDirection direction = ChatCueDirection.Unknown;
                 if (trigger == Trigger.ContinueDraft)
@@ -326,8 +409,9 @@ namespace WechatAi
                                 return;
                             }
                         }
-                        incoming = cue.LatestText;
+                        incoming = cue.ReplyText;
                         messageSignature = cue.LatestSignature;
+                        sourceAnchor = cue.LatestText;
                         direction = cue.Direction;
                     }
                     if (!StillCurrent(window, focus, bounds, version, true)) return;
@@ -345,7 +429,7 @@ namespace WechatAi
                     Editor = editor,
                     Version = version,
                     MessageSignature = messageSignature,
-                    SourceAnchor = messageSignature != 0 ? incoming : null,
+                    SourceAnchor = messageSignature != 0 ? sourceAnchor : null,
                     Direction = direction,
                     TextPosition = point,
                     Text = suggestion,
@@ -369,6 +453,7 @@ namespace WechatAi
                 return cue == null ? null : SuggestionEngine.ForUnreadableChat(cue.Direction, conversation);
 
             bool hasContext = conversation != null && conversation.Length > 1;
+            string[] style = followUp ? null : history.FindStyleExamples(incoming);
             string fallback = followUp ? SuggestionEngine.FollowUp(incoming)
                 : SuggestionEngine.Reply(incoming) ?? SuggestionEngine.ForShortIncoming(incoming);
             bool canUseModel = model != null && model.Available && (hasContext || incoming.Length >= 8);
@@ -378,7 +463,8 @@ namespace WechatAi
                 model.WarmUp();
             }
             string confirmed = followUp ? SuggestionEngine.SpecificFollowUp(incoming)
-                : hasContext ? SuggestionEngine.ReplyToConfirmedReference(conversation) : null;
+                : SuggestionEngine.ReplyToMealInvitation(incoming, conversation, style) ??
+                    (hasContext ? SuggestionEngine.ReplyToConfirmedReference(conversation) : null);
             if (!string.IsNullOrWhiteSpace(confirmed)) return confirmed;
             if (canUseModel)
             {
@@ -387,9 +473,9 @@ namespace WechatAi
                     budget.CancelAfter(followUp ? 1250 : hasContext ? 2700 : 1700);
                     string generated;
                     if (followUp) generated = await model.GenerateFollowUpAsync(conversation, budget.Token);
-                    else if (hasContext) generated = await model.GenerateContextReplyAsync(conversation, budget.Token);
-                    else generated = await model.GenerateAsync(incoming, true, budget.Token);
+                    else generated = await model.GenerateIncomingReplyAsync(incoming, hasContext ? conversation : null, style, budget.Token);
                     if (!string.IsNullOrWhiteSpace(generated) && generated.Length <= 75 &&
+                        !SameIncoming(generated, incoming) &&
                         (!(hasContext || followUp) || SuggestionEngine.UsesKnownReferences(generated, conversation))) return generated;
                 }
             }
@@ -456,7 +542,8 @@ namespace WechatAi
                 if (active.MessageSignature != 0 &&
                     ChatContext.CurrentMessageSignature(active.Window, active.Editor, active.Direction) != active.MessageSignature)
                 {
-                    string current = await ChatContext.ReadLatestMessageAsync(active.Window, active.Editor, active.Direction, token);
+                    string current = active.SourceAnchor == null ? null :
+                        await ChatContext.ReadLatestMessageAsync(active.Window, active.Editor, active.Direction, token);
                     if (!CurrentOffer(active)) return;
                     if (!SameIncoming(current, active.SourceAnchor))
                     {

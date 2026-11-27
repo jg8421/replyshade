@@ -128,16 +128,73 @@ namespace WechatAi
             string context = conversation == null || conversation.Count == 0 ? null : conversation[conversation.Count - 1].Text;
             if (direction == ChatCueDirection.Outgoing && !string.IsNullOrWhiteSpace(context))
                 return FollowUp(context);
-            if (direction == ChatCueDirection.Incoming)
-                return !string.IsNullOrWhiteSpace(context) && IsEnglish(context)
-                    ? "Could you tell me what you'd like me to look at?" : "方便说一下你主要想让我看哪部分吗？";
+            if (direction != ChatCueDirection.Unknown) return null;
             return "你好，方便聊两句吗？";
+        }
+
+        internal static string ReplyToMealInvitation(string incoming, IReadOnlyList<ChatMessage> conversation,
+            IReadOnlyList<string> style)
+        {
+            if (string.IsNullOrWhiteSpace(incoming) ||
+                !Regex.IsMatch(incoming, @"(?:我请你(?:去)?[吃喝]|这顿我请|我请客|请你吃个饭)") ||
+                ContainsAny(incoming, "没法", "不能", "吃亏", "吃苦", "罚酒", "发票", "领导", "过一下材料"))
+                return null;
+
+            string opening = ContainsAny(incoming, "哈哈", "我发工资", "发工资了") || HasStyle(style, "哈哈")
+                ? "哈哈好呀" : HasStyle(style, "好啊") ? "好啊" : "好呀";
+            string place = null, lastProposal = null;
+            bool waitsForPlace = false;
+            // Only the final incoming turn can supply tentative options. An earlier chat can be on another topic.
+            if (conversation != null)
+            {
+                for (int index = conversation.Count - 1; index >= 0 && index >= conversation.Count - 5; index--)
+                {
+                    ChatMessage turn = conversation[index];
+                    if (turn.Direction != ChatCueDirection.Incoming) break;
+                    if (turn.IsSupporting && turn.Text.StartsWith("[位置] ", StringComparison.Ordinal))
+                    {
+                        string title = turn.Text.Substring("[位置] ".Length).Trim();
+                        Match branch = Regex.Match(title, @"[（(](?<branch>[\u3400-\u9fff]{2,12})(?:店|分店)?[）)…\.]*$");
+                        if (place == null && branch.Success) place = branch.Groups["branch"].Value.TrimEnd('店');
+                        else if (place == null && title.Length <= 18 && !ContainsAny(title, "…", "...")) place = title;
+                    }
+                    else if (!turn.IsSupporting)
+                    {
+                        Match nominal = Regex.Match(turn.Text, @"^(?:就)?(?<place>[\u3400-\u9fff]{2,10})(?:那个|那家)(?:吧|？|\?|。)?$");
+                        if (nominal.Success && !ContainsAny(nominal.Groups["place"].Value, "你说", "我说", "之前", "上次", "不是", "不去", "想去"))
+                            lastProposal = nominal.Groups["place"].Value;
+                        waitsForPlace |= ContainsAny(turn.Text, "我看看", "再看看", "还没定", "看一下去哪", "哪家");
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(lastProposal) && (place == null || place.IndexOf(lastProposal, StringComparison.Ordinal) >= 0))
+                place = lastProposal;
+            bool mentionsDay = Regex.IsMatch(incoming, @"(?:周|星期|礼拜)[一二三四五六日天末]|今天|明天|后天|\d{1,2}[月日号]");
+            bool mentionsHour = Regex.IsMatch(incoming, @"(?:\d{1,2}|[一二两三四五六七八九十]{1,2})点|\d{1,2}:\d{2}");
+            if (mentionsDay && mentionsHour) return opening + "，我看看安排，晚点跟你确认。";
+            if (mentionsDay) return opening + "，大概几点方便？";
+            if (!string.IsNullOrWhiteSpace(place))
+                return opening + "，那就" + place + "那家？你哪天方便？";
+            return waitsForPlace ? opening + "，你看看哪家合适，我们再约时间？" :
+                opening + "，你想去哪家？";
+        }
+
+        private static bool HasStyle(IReadOnlyList<string> style, string phrase)
+        {
+            if (style == null) return false;
+            foreach (string sample in style)
+                if (sample.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
         }
 
         internal static string ReplyToConfirmedReference(IReadOnlyList<ChatMessage> conversation)
         {
             if (conversation == null || conversation.Count < 2) return null;
-            ChatMessage latest = conversation[conversation.Count - 1];
+            int latestIndex = conversation.Count - 1;
+            while (latestIndex >= 0 && conversation[latestIndex].IsSupporting) latestIndex--;
+            if (latestIndex < 1) return null;
+            ChatMessage latest = conversation[latestIndex];
             if (latest.Direction != ChatCueDirection.Incoming || string.IsNullOrWhiteSpace(latest.Text)) return null;
             string request = latest.Text;
             bool version = ContainsAny(request, "发", "传", "哪份", "哪个版本", "用哪版");
@@ -145,10 +202,10 @@ namespace WechatAi
             bool schedule = ContainsAny(request, "那会儿", "这个时间", "那个时间", "就定", "定你说", "按你说的时间");
             if (!(version && reference) && !schedule) return null;
 
-            for (int index = conversation.Count - 2; index >= 0; index--)
+            for (int index = latestIndex - 1; index >= 0; index--)
             {
                 ChatMessage turn = conversation[index];
-                if (turn.Direction != ChatCueDirection.Outgoing || string.IsNullOrWhiteSpace(turn.Text)) continue;
+                if (turn.IsSupporting || turn.Direction != ChatCueDirection.Outgoing || string.IsNullOrWhiteSpace(turn.Text)) continue;
                 string own = turn.Text;
                 if (ContainsAny(own, "可能", "暂定", "待定", "再确认", "看情况", "先等等", "我改", "换成", "改成"))
                 {
@@ -160,7 +217,7 @@ namespace WechatAi
                 if (schedule)
                 {
                     Match match = Regex.Match(own,
-                        @"(?<slot>(?:(?:周|星期)[一二三四五六日天]|[今明后]天)\s*(?:早上|上午|中午|下午|晚上)?\s*(?:[0-9一二三四五六七八九十两]{1,3}点(?:半|[0-9一二三四五六七八九十]{1,3}分)?|\d{1,2}[:：]\d{2}))\s*(?:我)?(?:都)?(?:可以|方便|有空|没问题)");
+                        @"(?<slot>(?:(?:(?:周|星期)[一二三四五六日天]|[今明后]天)\s*)?(?:早上|上午|中午|下午|晚上)?\s*(?:[0-9一二三四五六七八九十两]{1,3}点(?:半|[0-9一二三四五六七八九十]{1,3}分)?|\d{1,2}[:：]\d{2}))\s*(?:我)?(?:都)?(?:可以|方便|有空|没问题)");
                     if (match.Success) return "可以，就定" + match.Groups["slot"].Value.Trim() + "。";
                 }
                 if (version && reference)

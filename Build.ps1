@@ -19,6 +19,7 @@ $references = @(
     'System.Drawing.dll'
     'System.Windows.Forms.dll'
     'System.Net.Http.dll'
+    'System.Security.dll'
     'System.Web.Extensions.dll'
     (Join-Path $framework 'System.Runtime.dll')
     $winRuntime

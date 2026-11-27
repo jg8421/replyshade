@@ -22,11 +22,13 @@ namespace WechatAi
     {
         internal readonly ChatCueDirection Direction;
         internal readonly string Text;
+        internal readonly bool IsSupporting;
 
-        internal ChatMessage(ChatCueDirection direction, string text)
+        internal ChatMessage(ChatCueDirection direction, string text, bool isSupporting = false)
         {
             Direction = direction;
             Text = text;
+            IsSupporting = isSupporting;
         }
     }
 
@@ -37,17 +39,19 @@ namespace WechatAi
         internal readonly ChatCueDirection Direction;
         internal readonly string Text;
         internal readonly int Signature;
+        internal readonly string ReplyText;
         internal readonly string LatestText;
         internal readonly int LatestSignature;
         internal readonly ChatMessage[] Messages;
 
         internal ChatCue(bool hasView, ChatCueDirection direction, string text, int signature,
-            ChatMessage[] messages = null, string latestText = null, int latestSignature = 0)
+            ChatMessage[] messages = null, string latestText = null, int latestSignature = 0, string replyText = null)
         {
             HasView = hasView;
             Direction = direction;
             Text = text;
             Signature = signature;
+            ReplyText = replyText ?? latestText;
             Messages = messages ?? EmptyMessages;
             LatestText = latestText;
             LatestSignature = latestSignature;
@@ -65,8 +69,12 @@ namespace WechatAi
         private static readonly Regex Space = new Regex(@"[\p{Cc}\p{Cf}\s]+");
         private static readonly Regex HasWords = new Regex(@"[\p{L}\p{N}]");
         private static readonly Regex MediaLabel = new Regex(
-            @"^[\[【(（](?:图片|动画表情|表情|语音|视频|通话|文件|位置|photo|image|sticker|voice)[\]】)）]$",
+            @"^(?:[\[【(（](?:图片|动画表情|表情|语音|视频|通话|文件|位置|链接|photo|image|sticker|voice)[\]】)）]|动画表情|sticker)$",
             RegexOptions.IgnoreCase);
+        private static readonly Regex LocationAddress = new Regex(
+            @"(?:[省市][^\d]{1,18}(?:区|县|路|街|道)|(?:区|县)[^\d]{1,14}(?:路|街|道)|(?:路|街|道)\d{1,6}号)");
+        private static readonly Regex LinkDomain = new Regex(
+            @"^(?:https?://\S+|(?:[a-z0-9-]+\.)+[a-z]{2,12}(?:/\S*)?)$", RegexOptions.IgnoreCase);
 
         internal static async Task<ChatCue> ReadAsync(IntPtr window, Rectangle editor, CancellationToken token,
             bool incomingOnly = false)
@@ -172,8 +180,9 @@ namespace WechatAi
                 List<Bubble> bubbles = FindBubbles(pixels, dpi);
                 if (bubbles.Count == 0) return null;
                 Bubble latest = bubbles[bubbles.Count - 1];
-                return latest.Direction == direction
-                    ? await ReadBubbleAsync(image, latest.Bounds, dpi, token).ConfigureAwait(false) : null;
+                if (latest.Direction != direction || latest.IsMedia) return null;
+                BubbleReading reading = await ReadBubbleAsync(image, latest.Bounds, dpi, token).ConfigureAwait(false);
+                return reading == null || reading.Supporting ? null : reading.Text;
             }
         }
 
@@ -235,57 +244,55 @@ namespace WechatAi
 
             int latestSignature = pixels.Signature(latest.Bounds, Scale(dpi, 3));
             int signature = latest.Direction == ChatCueDirection.Incoming ? latestSignature : 0;
-            string anchor = null;
+            string replyText = null;
             string latestText = null;
             int remaining = MaxContextChars;
             var messages = new List<ChatMessage>();
             int newest = last;
-            if (incomingOnly)
-            {
-                anchor = await ReadBubbleAsync(image, latest.Bounds, dpi, token).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(anchor))
-                    return new ChatCue(true, latest.Direction, null, signature, latestSignature: latestSignature);
-                latestText = anchor;
-                messages.Add(new ChatMessage(latest.Direction, anchor));
-                remaining -= anchor.Length;
-                newest--;
-            }
-
             int oldest = Math.Max(0, bubbles.Count - MaxCandidates);
+            bool inLatestRun = true;
             while (newest >= oldest && messages.Count < MaxMessages && remaining > 0)
             {
                 token.ThrowIfCancellationRequested();
                 int batchSize = Math.Min(OcrBatchSize, newest - oldest + 1);
-                var batch = new Task<string>[batchSize];
+                var batch = new Task<BubbleReading>[batchSize];
                 for (int index = 0; index < batchSize; index++)
-                    batch[index] = ReadBubbleAsync(image, bubbles[newest - index].Bounds, dpi, token);
-                string[] results = await Task.WhenAll(batch).ConfigureAwait(false);
+                {
+                    Bubble candidate = bubbles[newest - index];
+                    batch[index] = candidate.IsMedia ? Task.FromResult<BubbleReading>(null)
+                        : ReadBubbleAsync(image, candidate.Bounds, dpi, token);
+                }
+                BubbleReading[] results = await Task.WhenAll(batch).ConfigureAwait(false);
                 for (int index = 0; index < batchSize && messages.Count < MaxMessages && remaining > 0; index++)
                 {
-                    string text = results[index];
-                    if (string.IsNullOrEmpty(text)) continue;
-                    if (newest - index == last)
-                    {
-                        latestText = text;
-                        if (latest.Direction == ChatCueDirection.Incoming) anchor = text;
-                    }
+                    int position = newest - index;
+                    Bubble bubble = bubbles[position];
+                    inLatestRun &= bubble.Direction == latest.Direction;
+                    BubbleReading reading = results[index];
+                    if (reading == null) continue;
+                    string text = reading.Text;
+                    if (position == last && !reading.Supporting) latestText = text;
+                    if (inLatestRun && replyText == null && !reading.Supporting) replyText = text;
                     if (text.Length > remaining)
                     {
                         remaining = 0;
                         break;
                     }
                     remaining -= text.Length;
-                    messages.Add(new ChatMessage(bubbles[newest - index].Direction, text));
+                    messages.Add(new ChatMessage(bubble.Direction, text, reading.Supporting));
                 }
                 newest -= batchSize;
             }
             messages.Reverse();
-            return new ChatCue(true, latest.Direction, anchor, signature, messages.ToArray(), latestText, latestSignature);
+            string anchor = latest.Direction == ChatCueDirection.Incoming ? replyText : null;
+            return new ChatCue(true, latest.Direction, anchor, signature, messages.ToArray(), latestText,
+                latestSignature, replyText);
         }
 
-        private static async Task<string> ReadBubbleAsync(Bitmap image, Rectangle crop, int dpi,
+        private static async Task<BubbleReading> ReadBubbleAsync(Bitmap image, Rectangle crop, int dpi,
             CancellationToken token)
         {
+            bool cardSize = crop.Height >= Scale(dpi, 60) && crop.Width >= Scale(dpi, 140);
             if (crop.Height >= Scale(dpi, 28) && crop.Width >= Scale(dpi, 28))
                 crop.Inflate(-Scale(dpi, 2), -Scale(dpi, 1));
             string text;
@@ -295,12 +302,44 @@ namespace WechatAi
                 catch (ExternalException) { return null; }
             }
 
-            text = Space.Replace(text ?? string.Empty, " ").Trim();
-            if (!HasWords.IsMatch(text) || MediaLabel.IsMatch(text)) return null;
-            if (text.Length <= MaxMessageChars) return text;
+            return InterpretReading(text, cardSize);
+        }
+
+        private static BubbleReading InterpretReading(string raw, bool cardSize)
+        {
+            string text = Space.Replace(raw ?? string.Empty, " ").Trim();
+            if (!HasWords.IsMatch(text) || MediaLabel.IsMatch(text.Replace(" ", ""))) return null;
+            if (cardSize)
+            {
+                string[] lines = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int index = 1; index < Math.Min(3, lines.Length); index++)
+                {
+                    string detail = Space.Replace(lines[index], " ").Trim();
+                    string prefix = LocationAddress.IsMatch(detail.Replace(" ", "")) ? "[位置] "
+                        : LinkDomain.IsMatch(detail) ? "[链接] " : null;
+                    if (prefix == null) continue;
+                    string title = Space.Replace(lines[0], " ").Trim();
+                    if (HasWords.IsMatch(title) && title.Length <= 120)
+                        return new BubbleReading(prefix + title, true);
+                }
+            }
+
+            if (text.Length <= MaxMessageChars) return new BubbleReading(text);
             int limit = MaxMessageChars - 1;
             if (char.IsHighSurrogate(text[limit - 1])) limit--;
-            return text.Substring(0, limit).TrimEnd() + "…";
+            return new BubbleReading(text.Substring(0, limit).TrimEnd() + "…");
+        }
+
+        private sealed class BubbleReading
+        {
+            internal readonly string Text;
+            internal readonly bool Supporting;
+
+            internal BubbleReading(string text, bool supporting = false)
+            {
+                Text = text;
+                Supporting = supporting;
+            }
         }
 
         private static bool TargetAt(IntPtr window, Point point)
@@ -316,12 +355,54 @@ namespace WechatAi
             var bubbles = new List<Bubble>();
             FindSide(pixels, dpi, false, background, bubbles);
             FindSide(pixels, dpi, true, background, bubbles);
+            FindMediaSide(pixels, dpi, false, background, bubbles);
+            FindMediaSide(pixels, dpi, true, background, bubbles);
             bubbles.Sort((left, right) =>
             {
                 int order = left.Bounds.Bottom.CompareTo(right.Bounds.Bottom);
                 return order != 0 ? order : right.Direction.CompareTo(left.Direction);
             });
             return bubbles;
+        }
+
+        private static void FindMediaSide(Pixels pixels, int dpi, bool right, int background, List<Bubble> bubbles)
+        {
+            // A photo or sticker can begin on the text rail without a solid bubble fill.
+            // Look for an opaque rectangle aligned with a separate avatar on the same side.
+            int inset = Scale(dpi, 5);
+            int width = Scale(dpi, 44);
+            int minimumHeight = Scale(dpi, 60);
+            int maximumHeight = Scale(dpi, 230);
+            int sizeStep = Scale(dpi, 3);
+            var direction = right ? ChatCueDirection.Outgoing : ChatCueDirection.Incoming;
+            for (int offset = Scale(dpi, 41); offset <= Scale(dpi, 96); offset += sizeStep)
+            {
+                int x = right ? pixels.Width - 1 - offset : offset;
+                int towardCenter = right ? -1 : 1;
+                int inside = x + towardCenter * width;
+                int outside = x - towardCenter * inset;
+                int avatar = x - towardCenter * Scale(dpi, 25);
+                for (int y = 1; y < pixels.Height - 1; )
+                {
+                    if (Difference(pixels.At(outside, y), background) > 6 ||
+                        Difference(pixels.At(x, y), background) < 11 ||
+                        Difference(pixels.At(inside, y), background) < 11) { y++; continue; }
+                    int top = y;
+                    do { y++; }
+                    while (y < pixels.Height - 1 && Difference(pixels.At(outside, y), background) <= 6 &&
+                        Difference(pixels.At(x, y), background) >= 11 && Difference(pixels.At(inside, y), background) >= 11);
+                    int height = y - top;
+                    if (height < minimumHeight || height > maximumHeight || top <= inset ||
+                        y >= pixels.Height - 1 || Difference(pixels.At(avatar, top + inset * 2), background) < 11 ||
+                        Difference(pixels.At(avatar, y - inset), background) > 6) continue;
+
+                    var bounds = Rectangle.FromLTRB(Math.Min(x, inside), top, Math.Max(x, inside) + 1, y);
+                    bool overlapsBubble = bubbles.Exists(bubble => !bubble.IsMedia && bubble.Direction == direction &&
+                        bubble.Bounds.IntersectsWith(bounds));
+                    if (!overlapsBubble)
+                        AddBubble(bubbles, new Bubble(bounds, direction, true));
+                }
+            }
         }
 
         private static void FindSide(Pixels pixels, int dpi, bool right, int background, List<Bubble> bubbles)
@@ -420,12 +501,14 @@ namespace WechatAi
         {
             internal readonly Rectangle Bounds;
             internal readonly ChatCueDirection Direction;
+            internal readonly bool IsMedia;
             internal int Area { get { return Bounds.Width * Bounds.Height; } }
 
-            internal Bubble(Rectangle bounds, ChatCueDirection direction)
+            internal Bubble(Rectangle bounds, ChatCueDirection direction, bool isMedia = false)
             {
                 Bounds = bounds;
                 Direction = direction;
+                IsMedia = isMedia;
             }
         }
 
