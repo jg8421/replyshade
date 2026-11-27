@@ -1,0 +1,11 @@
+/model/
+/dist/
+*.exe
+*.dll
+*.gguf
+*.zip
+*.log
+*.pdb
+*.part
+*.user
+.vs/
